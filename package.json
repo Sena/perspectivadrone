@@ -18,11 +18,11 @@
 	"dependencies": {
 		"@astrojs/cloudflare": "^14.4.9",
 		"@astrojs/react": "^7.1.9",
-		"@emdash-cms/cloudflare": "^1.6.0",
-		"@emdash-cms/plugin-forms": "^0.2.14",
+		"@emdash-cms/cloudflare": "^1.7.0",
+		"@emdash-cms/plugin-forms": "^0.2.15",
 		"@perspectiva/receber-arquivos": "workspace:*",
 		"astro": "^7.4.13",
-		"emdash": "^1.6.0",
+		"emdash": "^1.7.0",
 		"react": "19.3.1",
 		"react-dom": "19.3.1"
 	},
