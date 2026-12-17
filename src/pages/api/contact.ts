@@ -42,6 +42,62 @@ const MAX_NAME = 120;
 const MAX_EMAIL = 200;
 const MAX_MESSAGE = 5_000;
 
+/**
+ * Teto do corpo bruto do formulário. Os campos válidos somam no máximo
+ * ~5,3 KiB; 32 KiB dá folga para multipart e impede que um POST gigante
+ * (com ou sem campo válido) seja lido inteiro para a memória do Worker.
+ */
+const MAX_BODY_BYTES = 32 * 1024;
+const FORM_CONTENT_TYPES = new Set(["application/x-www-form-urlencoded", "multipart/form-data"]);
+
+interface LimitedForm {
+	ok: boolean;
+	form?: FormData;
+	reason?: "too_large" | "invalid" | "unsupported";
+}
+
+async function readFormWithLimit(request: Request, maxBytes: number): Promise<LimitedForm> {
+	const contentType = request.headers.get("content-type") ?? "";
+	const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+	if (!FORM_CONTENT_TYPES.has(mediaType)) return { ok: false, reason: "unsupported" };
+
+	const declared = Number(request.headers.get("content-length"));
+	if (Number.isFinite(declared) && declared > maxBytes) return { ok: false, reason: "too_large" };
+	if (!request.body) return { ok: false, reason: "invalid" };
+
+	const reader = request.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => {});
+				return { ok: false, reason: "too_large" };
+			}
+			chunks.push(value);
+		}
+	} catch {
+		return { ok: false, reason: "invalid" };
+	}
+
+	const merged = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		merged.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+
+	try {
+		const form = await new Response(merged, { headers: { "content-type": contentType } }).formData();
+		return { ok: true, form };
+	} catch {
+		return { ok: false, reason: "invalid" };
+	}
+}
+
 function json(body: Record<string, unknown>, status = 200) {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -100,7 +156,17 @@ export const POST: APIRoute = async ({ request, site }) => {
       );
     }
 
-    const data = await request.formData();
+    const parsed = await readFormWithLimit(request, MAX_BODY_BYTES);
+    if (!parsed.ok || !parsed.form) {
+      if (parsed.reason === "too_large") {
+        return json({ message: "Mensagem longa demais. Encurte e tente de novo." }, 413);
+      }
+      if (parsed.reason === "unsupported") {
+        return json({ message: "Formato de envio não suportado." }, 415);
+      }
+      return json({ message: "Por favor, preencha todos os campos obrigatórios." }, 400);
+    }
+    const data = parsed.form;
     const name = data.get("name")?.toString();
     const email = data.get("email")?.toString();
     const message = data.get("message")?.toString();

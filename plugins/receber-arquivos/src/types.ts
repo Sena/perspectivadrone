@@ -31,6 +31,7 @@ export interface KVAccessLike {
     expectedRevision: string | null,
     value: unknown,
   ): Promise<{ applied: true; revision: string } | { applied: false }>;
+  list(prefix?: string): Promise<Array<{ key: string; value: unknown }>>;
 }
 
 export interface SettingsAccessLike {

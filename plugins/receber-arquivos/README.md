@@ -18,14 +18,27 @@ painel e **desative** em seguida.
 ## Como funciona
 
 - `POST upload/start` valida tamanho, cota e duplicata; cria o registro
-  `pending` e o multipart no R2.
-- `PUT upload/part?uploadId&partNumber&token` recebe **5 MiB por requisição** e
-  chama `uploadPart` no R2. O host do EmDash lê o corpo da rota antes do handler
-  e limita a 8 MiB (`PLUGIN_ROUTE_MAX_BODY_BYTES`), então streaming cru pelo
-  plugin não é possível — 5 MiB é o mínimo de parte do R2 e mantém 1.024 partes
-  para 5 GiB (teto do R2: 10.000).
+  `pending` e o multipart no R2. Tem trava de volume por identidade (10 inícios
+  a cada 10 min), contada no KV do plugin com CAS e podada na limpeza
+  preguiçosa; sem IP (`requestMeta.ip` nulo), a identidade é o fingerprint
+  `user-agent` + `accept-language`. Se o KV falhar, cai numa janela em memória
+  do isolate.
+- `PUT upload/part?uploadId&partNumber` recebe **5 MiB por requisição** e
+  chama `uploadPart` no R2. O token vai no header **`X-Upload-Token`** (a query
+  `?token=` ainda é aceita como fallback para clientes antigos). O host do
+  EmDash lê o corpo da rota antes do handler e limita a 8 MiB
+  (`PLUGIN_ROUTE_MAX_BODY_BYTES`), então streaming cru pelo plugin não é
+  possível — 5 MiB é o mínimo de parte do R2 e mantém 1.024 partes para 5 GiB
+  (teto do R2: 10.000).
+- `GET upload/status?uploadId` também usa `X-Upload-Token` (mesmo fallback).
 - `POST upload/complete` fecha o multipart, confere o tamanho no `head()` e
-  marca o registro como `ready`.
+  marca o registro como `ready`; a resposta não devolve `storageKey`.
+- `GET status` (público) devolve só `ok`, `active`, `maxFileSize` e `closed` —
+  uso e cota ficam no `admin/stats`.
+- `admin/meta` devolve `id`, `filename`, `contentType`, `size` e `status`, sem
+  `storageKey`: a chave do R2 só é resolvida na rota de download
+  (`src/pages/api/receber-arquivos/[id].ts`), que lê o registro direto do
+  storage do plugin via `PluginStorageRepository` do EmDash.
 - Download e exclusão passam por rotas privadas (`plugins:read` e
   `plugins:manage`); o download em si é servido por
   `src/pages/api/receber-arquivos/[id].ts` porque resposta raw de rota de plugin
