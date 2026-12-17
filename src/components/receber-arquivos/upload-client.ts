@@ -343,8 +343,13 @@ function init(): void {
       if (attempt > 0) await sleep(RETRY_DELAYS_MS[attempt - 1] ?? 7000, signal);
       try {
         await call<{ partNumber: number; etag: string }>(
-          `upload/part?uploadId=${encodeURIComponent(data.uploadId)}&partNumber=${partNumber}&token=${encodeURIComponent(data.token)}`,
-          { method: "POST", body: blob, signal },
+          `upload/part?uploadId=${encodeURIComponent(data.uploadId)}&partNumber=${partNumber}`,
+          {
+            method: "POST",
+            headers: { "X-Upload-Token": data.token },
+            body: blob,
+            signal,
+          },
         );
         return;
       } catch (error) {
@@ -458,8 +463,8 @@ function init(): void {
     toggle(resumeButton, false);
     try {
       const status = await call<StatusData>(
-        `upload/status?uploadId=${encodeURIComponent(pendingResume.uploadId)}&token=${encodeURIComponent(pendingResume.token)}`,
-        { method: "GET" },
+        `upload/status?uploadId=${encodeURIComponent(pendingResume.uploadId)}`,
+        { method: "GET", headers: { "X-Upload-Token": pendingResume.token } },
       );
       await runUpload(selected, pendingResume, status.uploadedParts ?? []);
     } catch (error) {

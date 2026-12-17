@@ -1,4 +1,5 @@
 import type { APIRoute } from "astro";
+import { PluginStorageRepository } from "emdash";
 // @ts-ignore - módulo virtual do runtime Cloudflare (Astro 6 / adapter v13+)
 import { env } from "cloudflare:workers";
 
@@ -6,6 +7,10 @@ export const prerender = false;
 
 const ADMIN_ROLE = 50;
 const NOINDEX = "noindex, nofollow, noarchive";
+
+// Storage declarado pelo plugin "Receber arquivos" (`plugins/receber-arquivos`).
+const PLUGIN_ID = "receber-arquivos";
+const PLUGIN_UPLOADS_COLLECTION = "uploads";
 
 interface DownloadMeta {
   storageKey: string;
@@ -51,7 +56,7 @@ function contentDisposition(filename: string): string {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
-export const GET: APIRoute = async ({ params, locals, request, url }) => {
+export const GET: APIRoute = async ({ params, locals, request }) => {
   const id = params.id;
   if (!id) return textResponse(400, "Requisição inválida.");
 
@@ -61,28 +66,19 @@ export const GET: APIRoute = async ({ params, locals, request, url }) => {
     return textResponse(403, "Sem permissão para baixar este arquivo.");
   }
 
-  // Os metadados vivem no storage do plugin; a rota privada é a fonte única.
-  // Chamamos o handler em processo: `fetch` para o próprio domínio não volta
-  // para o script no Workers (a subrequisição morre em 404).
+  // Os metadados vivem no storage do plugin e a chave do R2 só é resolvida
+  // aqui, no servidor (SEC-004): a rota privada `admin/meta` não a devolve.
+  // `PluginStorageRepository` é a API pública do EmDash para o mesmo storage
+  // declarado pelo plugin — leitura direta, sem passar pelo dispatcher HTTP.
   let meta: DownloadMeta | null = null;
   try {
-    const metaUrl = new URL("/_emdash/api/plugins/receber-arquivos/admin/meta", url.origin);
-    metaUrl.searchParams.set("id", id);
-    const metaRequest = new Request(metaUrl, {
-      method: "GET",
-      headers: { accept: "application/json" },
-    });
-    const result = await locals.emdash.handlePluginApiRoute(
-      "receber-arquivos",
-      "GET",
-      "admin/meta",
-      metaRequest,
-      user,
+    const repo = new PluginStorageRepository<DownloadMeta>(
+      locals.emdash.db,
+      PLUGIN_ID,
+      PLUGIN_UPLOADS_COLLECTION,
+      [],
     );
-    // `success` já é obrigatório no HandlerResponse do host; só o `data` chega
-    // como `unknown` e por isso leva cast.
-    const payload = result.data as (DownloadMeta & { ok?: boolean }) | undefined;
-    if (result.success && payload?.ok) meta = payload;
+    meta = await repo.get(id);
   } catch {
     return textResponse(503, "Não foi possível ler o arquivo agora.");
   }

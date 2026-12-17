@@ -39,7 +39,10 @@ test.describe("Receber arquivos", () => {
     expect(payload.success).toBe(true);
     expect(payload.data.ok).toBe(true);
     expect(payload.data.maxFileSize).toBeGreaterThan(0);
-    expect(payload.data.quotaBytes).toBeGreaterThan(0);
+    expect(typeof payload.data.closed).toBe("boolean");
+    // SEC-003: uso e cota são do admin, não da rota pública.
+    expect(payload.data).not.toHaveProperty("quotaBytes");
+    expect(payload.data).not.toHaveProperty("usedBytes");
   });
 
   test("download exige sessão de administrador", async ({ request }) => {

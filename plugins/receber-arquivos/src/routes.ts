@@ -111,6 +111,17 @@ async function cleanupExpired(ctx: PluginRouteContext): Promise<void> {
   if (typeof last === "number" && now - last < 10 * 60 * 1000) return;
   await ctx.kv.set(CLEANUP_KEY, now).catch(() => undefined);
 
+  // Chaves de rate limit sem nenhum hit na janela viram lixo no KV: poda junto.
+  try {
+    for (const entry of await ctx.kv.list(RATE_LIMIT_PREFIX)) {
+      if (pruneRateHits(entry.value, now).length === 0) {
+        await ctx.kv.delete(entry.key).catch(() => false);
+      }
+    }
+  } catch {
+    // Listagem indisponível/KV fora: a poda é best-effort.
+  }
+
   const page = await uploads(ctx).query({
     where: { status: "pending", expiresAt: { lt: new Date(now).toISOString() } },
     limit: 5,
@@ -150,23 +161,74 @@ function toAdminItem(id: string, record: UploadRecord) {
 
 const START_WINDOW_MS = 10 * 60 * 1000;
 const MAX_STARTS_PER_WINDOW = 10;
-const startHitsByIp = new Map<string, number[]>();
+const RATE_LIMIT_PREFIX = "rl:start:";
+const startHitsByKey = new Map<string, number[]>();
 
-function isStartRateLimited(ip: string): boolean {
+function pruneRateHits(value: unknown, now: number): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (at): at is number => typeof at === "number" && Number.isFinite(at) && now - at < START_WINDOW_MS,
+  );
+}
+
+/**
+ * Identidade da trava: IP confiável quando existe (no Workers o EmDash lê
+ * `cf-connecting-ip`); sem IP (dev/proxy sem header), um fingerprint básico
+ * separa os clientes em vez de um balde único para todo mundo.
+ */
+function startRateIdentity(ctx: PluginRouteContext): string {
+  const ip = ctx.requestMeta.ip?.trim();
+  if (ip) return `ip:${ip}`;
+  const ua = ctx.request.headers.get("user-agent") ?? "";
+  const lang = ctx.request.headers.get("accept-language") ?? "";
+  return `noip:${ua}|${lang}`;
+}
+
+function isStartRateLimitedInMemory(key: string): boolean {
   const now = Date.now();
-  const recent = (startHitsByIp.get(ip) ?? []).filter((at) => now - at < START_WINDOW_MS);
+  const recent = pruneRateHits(startHitsByKey.get(key), now);
   if (recent.length >= MAX_STARTS_PER_WINDOW) {
-    startHitsByIp.set(ip, recent);
+    startHitsByKey.set(key, recent);
     return true;
   }
   recent.push(now);
-  startHitsByIp.set(ip, recent);
-  if (startHitsByIp.size > 2_000) {
-    for (const [key, hits] of startHitsByIp) {
-      if (hits.every((at) => now - at >= START_WINDOW_MS)) startHitsByIp.delete(key);
+  startHitsByKey.set(key, recent);
+  if (startHitsByKey.size > 2_000) {
+    for (const [entryKey, hits] of startHitsByKey) {
+      if (pruneRateHits(hits, now).length === 0) startHitsByKey.delete(entryKey);
     }
   }
   return false;
+}
+
+/**
+ * Trava de volume por identidade no KV do plugin (CAS): vale entre isolates e
+ * sobrevive a reinício. Se o KV falhar, cai na janela em memória — mais fraca,
+ * mas ainda corta o abuso de um isolate só.
+ */
+async function isStartRateLimited(ctx: PluginRouteContext): Promise<boolean> {
+  const keyHash = await sha256Hex(startRateIdentity(ctx));
+  const key = `${RATE_LIMIT_PREFIX}${keyHash}`;
+  const now = Date.now();
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const current = await ctx.kv.getVersioned<unknown>(key);
+      const recent = pruneRateHits(current?.value, now);
+      if (recent.length >= MAX_STARTS_PER_WINDOW) return true;
+      const result = await ctx.kv.compareAndSet(key, current?.revision ?? null, [...recent, now]);
+      if (result.applied) return false;
+    }
+  } catch {
+    // KV indisponível: usa a janela em memória do isolate.
+  }
+  return isStartRateLimitedInMemory(keyHash);
+}
+
+/** Token do upload em andamento: header primeiro; query mantida para clientes antigos. */
+function uploadTokenFromRequest(request: Request): string {
+  const header = request.headers.get("x-upload-token");
+  if (header !== null && header.trim() !== "") return header.trim();
+  return new URL(request.url).searchParams.get("token") ?? "";
 }
 
 export async function handleStatus(ctx: PluginRouteContext) {
@@ -180,12 +242,11 @@ export async function handleStatus(ctx: PluginRouteContext) {
 
   const active = activeVal !== false;
   const quotaBytes = Math.round(quotaGb * GIB);
+  // Público: só o necessário para a página de envio. Uso/cota ficam no admin.
   return {
     ok: true,
     active,
     maxFileSize: Math.round(maxFileSizeGb * GIB),
-    quotaBytes,
-    usedBytes,
     closed: !active || usedBytes >= quotaBytes,
   };
 }
@@ -205,9 +266,8 @@ export async function handleStart(ctx: PluginRouteContext) {
     return { ok: false, error: "UNAUTHORIZED_ORIGIN" };
   }
 
-  // 3) Trava de volume por IP
-  const ip = ctx.requestMeta.ip ?? "desconhecido";
-  if (isStartRateLimited(ip)) {
+  // 3) Trava de volume por identidade (KV compartilhado; memória como fallback)
+  if (await isStartRateLimited(ctx)) {
     return { ok: false, error: "RATE_LIMITED" };
   }
 
@@ -323,7 +383,7 @@ export async function handleUploadStatus(ctx: PluginRouteContext) {
   const auth = await authorizeUpload(
     ctx,
     url.searchParams.get("uploadId") ?? "",
-    url.searchParams.get("token") ?? "",
+    uploadTokenFromRequest(ctx.request),
   );
   if (!auth.ok) return { ok: false, error: auth.error };
 
@@ -342,7 +402,7 @@ export async function handleUploadStatus(ctx: PluginRouteContext) {
 export async function handlePart(ctx: PluginRouteContext) {
   const url = new URL(ctx.request.url);
   const uploadId = url.searchParams.get("uploadId") ?? "";
-  const token = url.searchParams.get("token") ?? "";
+  const token = uploadTokenFromRequest(ctx.request);
   const partNumber = Number(url.searchParams.get("partNumber"));
   const bytes = ctx.input;
 
@@ -506,7 +566,6 @@ export async function handleAdminMeta(ctx: PluginRouteContext) {
   return {
     ok: true,
     id,
-    storageKey: record.storageKey,
     filename: record.filename,
     contentType: record.contentType,
     size: record.size,

@@ -98,7 +98,7 @@ jobs:
     # Os baselines visuais nascem desta imagem — nunca os regenere fora dela.
     # Ao subir o @playwright/test no lockfile, suba a tag da imagem junto (vX.Y.Z-jammy).
     container:
-      image: mcr.microsoft.com/playwright:v1.65.0-jammy
+      image: mcr.microsoft.com/playwright:v1.66.0-jammy
     strategy:
       fail-fast: false
       matrix:
